@@ -333,6 +333,9 @@ const OptionId BaseSearchParams::kCacheHistoryLengthId{
 const OptionId BaseSearchParams::kMaxCollisionVisitsId{
     "max-collision-visits", "MaxCollisionVisits",
     "Total allowed node collision visits, per batch."};
+const OptionId BaseSearchParams::kCollisionVisitWeightId{
+    "collision-visit-weight", "CollisionVisitWeight",
+    "Extra local starts per failed visit in a selection wave (0 disables)."};
 const OptionId BaseSearchParams::kMaxCollisionEventsId{
     "max-collision-events", "MaxCollisionEvents",
     "Allowed node collision events, per batch."};
@@ -607,6 +610,7 @@ void BaseSearchParams::Populate(OptionsParser* options) {
   options->Add<ChoiceOption>(kFpuStrategyAtRootId, fpu_strategy) = "same";
   options->Add<FloatOption>(kFpuValueAtRootId, -100.0f, 100.0f) = 1.0f;
   options->Add<IntOption>(kCacheHistoryLengthId, 0, 7) = 0;
+  options->Add<IntOption>(kCollisionVisitWeightId, 0, 32) = 4;
   options->Add<IntOption>(kMaxCollisionEventsId, 1, 65536) = 917;
   options->Add<IntOption>(kMaxCollisionVisitsId, 1, 100000000) = 80000;
   options->Add<IntOption>(kMaxCollisionVisitsScalingStartId, 1, 100000) = 28;
@@ -709,6 +713,7 @@ BaseSearchParams::BaseSearchParams(const OptionsDict& options)
       kCacheHistoryLength(options.Get<int>(kCacheHistoryLengthId)),
       kPolicySoftmaxTemp(
           options.Get<float>(SharedBackendParams::kPolicySoftmaxTemp)),
+      kCollisionVisitWeight(options.Get<int>(kCollisionVisitWeightId)),
       kMaxCollisionEvents(options.Get<int>(kMaxCollisionEventsId)),
       kMaxCollisionVisits(options.Get<int>(kMaxCollisionVisitsId)),
       kOutOfOrderEval(options.Get<bool>(kOutOfOrderEvalId)),

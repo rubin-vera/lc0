@@ -1831,6 +1831,13 @@ void SearchWorker::PickNodesToExtendTask(
           current_score[best_idx] = current_pol[best_idx] * puct_mult /
                                         (1 + current_nstarted[best_idx]) +
                                     current_util[best_idx];
+        } else {
+          // Weight 0 is stock selection, 1 matches P01. No shared writes.
+          current_nstarted[best_idx] +=
+              params_.GetCollisionVisitWeight() * new_visits;
+          current_score[best_idx] = current_pol[best_idx] * puct_mult /
+                                        (1 + current_nstarted[best_idx]) +
+                                    current_util[best_idx];
         }
         if ((decremented &&
              (child_node->GetN() == 0 || child_node->IsTerminal()))) {
