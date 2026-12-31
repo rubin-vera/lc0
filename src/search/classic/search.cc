@@ -1301,11 +1301,14 @@ void SearchWorker::GatherMinibatch() {
 
   int thread_count = search_->thread_count_.load(std::memory_order_acquire);
 
+  // Extend once, only when a partially filled NN batch can benefit.
+  // Keep the original bound for all-OOO searches and near a stop.
+  int ooo_limit = max_out_of_order_;
   // Gather nodes to process in the current batch.
   // If we had too many nodes out of order, also interrupt the iteration so
   // that search can exit.
   while (minibatch_size < target_minibatch_size_ &&
-         number_out_of_order_ < max_out_of_order_) {
+         number_out_of_order_ < ooo_limit) {
     // If there's something to process without touching slow neural net, do it.
     if (minibatch_size > 0 && computation_->UsedBatchSize() == 0) return;
 
@@ -1328,7 +1331,7 @@ void SearchWorker::GatherMinibatch() {
 
     PickNodesToExtend(
         std::min({collisions_left, target_minibatch_size_ - minibatch_size,
-                  max_out_of_order_ - number_out_of_order_}));
+                  ooo_limit - number_out_of_order_}));
 
     // Count the non-collisions.
     int non_collisions = 0;
@@ -1431,6 +1434,15 @@ void SearchWorker::GatherMinibatch() {
         if ((collisions_left -= picked_node.multivisit) <= 0) return;
         if (search_->stop_.load(std::memory_order_acquire)) return;
       }
+    }
+    if (ooo_limit == max_out_of_order_ &&
+        number_out_of_order_ >= ooo_limit && minibatch_size < target_minibatch_size_ &&
+        computation_->UsedBatchSize() > 0 && params_.GetMaxOutOfOrderEvalsFactor() > 0 &&
+        !search_->stop_.load(std::memory_order_relaxed)) {
+      const bool queued = search_->backend_waiting_counter_.load(
+                              std::memory_order_relaxed) > 0;
+      const int room = target_minibatch_size_ - minibatch_size;
+      ooo_limit += std::min(max_out_of_order_ / 2, room * (queued ? 3 : 1));
     }
   }
 }
