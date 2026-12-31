@@ -1563,6 +1563,79 @@ void SearchWorker::EnsureNodeTwoFoldCorrectForDepth(Node* child_node,
   }
 }
 
+namespace {
+// For frozen selection statistics, the k-th start on an edge has
+// marginal score q + u / (n + k). Allocate the best 'budget' starts.
+struct WaveEdge {
+  double q;
+  double u;
+  int n;
+  int cap;
+  int count;
+};
+
+// Keep an upper threshold with at most 'budget' scores strictly above
+// it. Rounding and ties are resolved by discrete marginal score below.
+// Return false when the estimates cannot cover the wave. The caller
+// then runs stock selection, including normal collision accounting.
+bool AllocateWave(WaveEdge* edges, int size, int budget) {
+  int capacity = 0;
+  double lo = std::numeric_limits<double>::max();
+  double hi = std::numeric_limits<double>::lowest();
+  for (int i = 0; i < size; ++i) {
+    auto& e = edges[i];
+    e.count = 0;
+    if (!e.cap) continue;
+    capacity += e.cap;
+    lo = std::min(lo, e.q);
+    hi = std::max(hi, e.q + e.u / (1.0 + e.n));
+  }
+  if (capacity < budget) return false;
+
+  auto above = [](const WaveEdge& e, double threshold) {
+    if (!e.cap) return 0;
+    if (e.q > threshold) return e.cap;
+    if (e.u <= 0.0) return 0;
+    if (e.q == threshold) return e.cap;
+    const double starts = e.u / (threshold - e.q) - (1.0 + e.n);
+    if (starts >= e.cap) return e.cap;
+    return starts <= 0.0 ? 0 : static_cast<int>(std::ceil(starts));
+  };
+  for (int step = 0; step < 20 && lo < hi; ++step) {
+    const double mid = (lo + hi) * 0.5;
+    int total = 0;
+    for (int i = 0; i < size && total <= budget; ++i) {
+      total += above(edges[i], mid);
+    }
+    if (total > budget) lo = mid;
+    else hi = mid;
+  }
+  int left = budget;
+  for (int i = 0; i < size; ++i) {
+    edges[i].count = above(edges[i], hi);
+    left -= edges[i].count;
+  }
+  if (left < 0) return false;  // Guard roundoff at the initial bound.
+  while (left > 0) {
+    int best = -1;
+    double score = std::numeric_limits<double>::lowest();
+    for (int i = 0; i < size; ++i) {
+      const auto& e = edges[i];
+      if (e.count == e.cap) continue;
+      const double next = e.q + e.u / (1.0 + e.n + e.count);
+      if (next > score) {
+        best = i;
+        score = next;
+      }
+    }
+    if (best < 0) return false;
+    ++edges[best].count;
+    --left;
+  }
+  return true;
+}
+}  // namespace
+
 void SearchWorker::PickNodesToExtendTask(
     Node* node, int base_depth, int collision_limit,
     const std::vector<Move>& moves_to_base,
@@ -1723,87 +1796,126 @@ void SearchWorker::PickNodesToExtendTask(
       const float puct_mult =
           cpuct * std::sqrt(std::max(node->GetChildrenVisits(), 1u));
       int cache_filled_idx = -1;
-      while (cur_limit > 0) {
-        // Perform UCT for current node.
-        float best = std::numeric_limits<float>::lowest();
-        int best_idx = -1;
-        float best_without_u = std::numeric_limits<float>::lowest();
-        float second_best = std::numeric_limits<float>::lowest();
-        bool can_exit = false;
-        best_edge.Reset();
-        for (int idx = 0; idx < max_needed; ++idx) {
-          if (idx > cache_filled_idx) {
-            if (idx == 0) {
-              cur_iters[idx] = node->Edges();
-            } else {
-              cur_iters[idx] = cur_iters[idx - 1];
-              ++cur_iters[idx];
-            }
-            current_nstarted[idx] = cur_iters[idx].GetNStarted();
-          }
-          int nstarted = current_nstarted[idx];
-          const float util = current_util[idx];
-          if (idx > cache_filled_idx) {
-            current_score[idx] =
-                current_pol[idx] * puct_mult / (1 + nstarted) + util;
-            cache_filled_idx++;
-          }
+      std::array<WaveEdge, 256> plan;
+      bool planned = false;
+      int next = 0;
+      // Retain the fast stock path for narrow waves and forced moves.
+      if (cur_limit >= 32 && max_needed > 1) {
+        auto edge = node->Edges();
+        for (int i = 0; i < max_needed; ++i, ++edge) {
+          cur_iters[i] = edge;
+          current_nstarted[i] = edge.GetNStarted();
+          bool eligible = true;
           if (is_root_node) {
-            // If there's no chance to catch up to the current best node with
-            // remaining playouts, don't consider it.
-            // best_move_node_ could have changed since best_node_n was
-            // retrieved. To ensure we have at least one node to expand, always
-            // include current best node.
-            if (cur_iters[idx] != search_->current_best_edge_ &&
+            if (edge != search_->current_best_edge_ &&
                 latest_time_manager_hints_.GetEstimatedRemainingPlayouts() <
-                    best_node_n - cur_iters[idx].GetN()) {
-              continue;
+                    best_node_n - edge.GetN()) {
+              eligible = false;
             }
-            // If root move filter exists, make sure move is in the list.
             if (!root_move_filter.empty() &&
                 std::find(root_move_filter.begin(), root_move_filter.end(),
-                          cur_iters[idx].GetMove()) == root_move_filter.end()) {
-              continue;
+                          edge.GetMove()) == root_move_filter.end()) {
+              eligible = false;
             }
           }
-
-          float score = current_score[idx];
-          if (score > best) {
-            second_best = best;
-            second_best_edge = best_edge;
-            best = score;
-            best_idx = idx;
-            best_without_u = util;
-            best_edge = cur_iters[idx];
-          } else if (score > second_best) {
-            second_best = score;
-            second_best_edge = cur_iters[idx];
-          }
-          if (can_exit) break;
-          if (nstarted == 0) {
-            // One more loop will get 2 unvisited nodes, which is sufficient to
-            // ensure second best is correct. This relies upon the fact that
-            // edges are sorted in policy decreasing order.
-            can_exit = true;
-          }
+          const int cap = eligible ? cur_limit : 0;
+          plan[i] = {current_util[i], current_pol[i] * puct_mult,
+                     current_nstarted[i], cap, 0};
         }
+        planned = AllocateWave(plan.data(), max_needed, cur_limit);
+        // A wave plan only describes this budget. Do not extrapolate
+        // single-path collision multiplicity beyond it.
+        if (planned) max_limit = std::min(max_limit, cur_limit);
+      }
+      while (cur_limit > 0) {
+        int best_idx = -1;
         int new_visits = 0;
-        if (second_best_edge) {
-          int estimated_visits_to_change_best = std::numeric_limits<int>::max();
-          if (best_without_u < second_best) {
-            const auto n1 = current_nstarted[best_idx] + 1;
-            estimated_visits_to_change_best = static_cast<int>(
-                std::max(1.0f, std::min(current_pol[best_idx] * puct_mult /
-                                                (second_best - best_without_u) -
-                                            n1 + 1,
-                                        1e9f)));
-          }
-          second_best_edge.Reset();
-          max_limit = std::min(max_limit, estimated_visits_to_change_best);
-          new_visits = std::min(cur_limit, estimated_visits_to_change_best);
+        if (planned) {
+          while (next < max_needed && !plan[next].count) ++next;
+          assert(next < max_needed);
+          best_idx = next++;
+          best_edge = cur_iters[best_idx];
+          new_visits = plan[best_idx].count;
         } else {
-          // No second best - only one edge, so everything goes in here.
-          new_visits = cur_limit;
+          // Perform UCT for current node.
+          float best = std::numeric_limits<float>::lowest();
+          float best_without_u = std::numeric_limits<float>::lowest();
+          float second_best = std::numeric_limits<float>::lowest();
+          bool can_exit = false;
+          best_edge.Reset();
+          for (int idx = 0; idx < max_needed; ++idx) {
+            if (idx > cache_filled_idx) {
+              if (idx == 0) {
+                cur_iters[idx] = node->Edges();
+              } else {
+                cur_iters[idx] = cur_iters[idx - 1];
+                ++cur_iters[idx];
+              }
+              current_nstarted[idx] = cur_iters[idx].GetNStarted();
+            }
+            int nstarted = current_nstarted[idx];
+            const float util = current_util[idx];
+            if (idx > cache_filled_idx) {
+              current_score[idx] =
+                  current_pol[idx] * puct_mult / (1 + nstarted) + util;
+              cache_filled_idx++;
+            }
+            if (is_root_node) {
+              // If there's no chance to catch up to the current best node with
+              // remaining playouts, don't consider it.
+              // best_move_node_ could have changed since best_node_n was
+              // retrieved. To ensure we have at least one node to expand, always
+              // include current best node.
+              if (cur_iters[idx] != search_->current_best_edge_ &&
+                  latest_time_manager_hints_.GetEstimatedRemainingPlayouts() <
+                      best_node_n - cur_iters[idx].GetN()) {
+                continue;
+              }
+              // If root move filter exists, make sure move is in the list.
+              if (!root_move_filter.empty() &&
+                  std::find(root_move_filter.begin(), root_move_filter.end(),
+                            cur_iters[idx].GetMove()) == root_move_filter.end()) {
+                continue;
+              }
+            }
+
+            float score = current_score[idx];
+            if (score > best) {
+              second_best = best;
+              second_best_edge = best_edge;
+              best = score;
+              best_idx = idx;
+              best_without_u = util;
+              best_edge = cur_iters[idx];
+            } else if (score > second_best) {
+              second_best = score;
+              second_best_edge = cur_iters[idx];
+            }
+            if (can_exit) break;
+            if (nstarted == 0) {
+              // One more loop will get 2 unvisited nodes, which is sufficient to
+              // ensure second best is correct. This relies upon the fact that
+              // edges are sorted in policy decreasing order.
+              can_exit = true;
+            }
+          }
+          if (second_best_edge) {
+            int estimated_visits_to_change_best = std::numeric_limits<int>::max();
+            if (best_without_u < second_best) {
+              const auto n1 = current_nstarted[best_idx] + 1;
+              estimated_visits_to_change_best = static_cast<int>(
+                  std::max(1.0f, std::min(current_pol[best_idx] * puct_mult /
+                                                  (second_best - best_without_u) -
+                                              n1 + 1,
+                                          1e9f)));
+            }
+            second_best_edge.Reset();
+            max_limit = std::min(max_limit, estimated_visits_to_change_best);
+            new_visits = std::min(cur_limit, estimated_visits_to_change_best);
+          } else {
+            // No second best - only one edge, so everything goes in here.
+            new_visits = cur_limit;
+          }
         }
         if (best_idx >= vtp_last_filled.back()) {
           auto* vtp_array = visits_to_perform.back().get()->data();
