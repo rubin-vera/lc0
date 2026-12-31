@@ -1301,6 +1301,7 @@ void SearchWorker::GatherMinibatch() {
 
   int thread_count = search_->thread_count_.load(std::memory_order_acquire);
 
+  int stalled_waves = 0;
   // Gather nodes to process in the current batch.
   // If we had too many nodes out of order, also interrupt the iteration so
   // that search can exit.
@@ -1431,6 +1432,17 @@ void SearchWorker::GatherMinibatch() {
         if ((collisions_left -= picked_node.multivisit) <= 0) return;
         if (search_->stop_.load(std::memory_order_acquire)) return;
       }
+    }
+
+    // Reduce the remaining collision budget after two consecutive waves
+    // yielding only collisions. Never bail out with an empty computation.
+    stalled_waves = non_collisions == 0 ? stalled_waves + 1 : 0;
+    if (stalled_waves >= 2 && computation_->UsedBatchSize() > 0) {
+      const bool queued = search_->backend_waiting_counter_.load(
+                              std::memory_order_relaxed) > 0;
+      const int room = target_minibatch_size_ - minibatch_size;
+      const int allowance = std::max(1, room * (queued ? 4 : 1));
+      collisions_left = std::min(collisions_left, allowance);
     }
   }
 }
