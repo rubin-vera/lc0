@@ -1831,6 +1831,13 @@ void SearchWorker::PickNodesToExtendTask(
           current_score[best_idx] = current_pol[best_idx] * puct_mult /
                                         (1 + current_nstarted[best_idx]) +
                                     current_util[best_idx];
+        } else {
+          // This reservation failed. Only change the scratch score for this
+          // allocation wave. The collision path owns all tree accounting.
+          current_nstarted[best_idx] += new_visits;
+          current_score[best_idx] = current_pol[best_idx] * puct_mult /
+                                        (1 + current_nstarted[best_idx]) +
+                                    current_util[best_idx];
         }
         if ((decremented &&
              (child_node->GetN() == 0 || child_node->IsTerminal()))) {
