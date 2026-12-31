@@ -1740,6 +1740,12 @@ void SearchWorker::PickNodesToExtendTask(
               ++cur_iters[idx];
             }
             current_nstarted[idx] = cur_iters[idx].GetNStarted();
+            // Freeze availability at the first read in each allocation
+            // wave. Normal reservations still update the U denominator.
+            const float completed = static_cast<float>(cur_iters[idx].GetN());
+            const float availability =
+                (1.0f + completed) / (1.0f + current_nstarted[idx]);
+            current_pol[idx] *= availability;
           }
           int nstarted = current_nstarted[idx];
           const float util = current_util[idx];
