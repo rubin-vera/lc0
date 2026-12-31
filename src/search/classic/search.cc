@@ -1730,6 +1730,7 @@ void SearchWorker::PickNodesToExtendTask(
         float best_without_u = std::numeric_limits<float>::lowest();
         float second_best = std::numeric_limits<float>::lowest();
         bool can_exit = false;
+        int busy_fallback = -1;
         best_edge.Reset();
         for (int idx = 0; idx < max_needed; ++idx) {
           if (idx > cache_filled_idx) {
@@ -1767,6 +1768,15 @@ void SearchWorker::PickNodesToExtendTask(
             }
           }
 
+          // Do this after both root filters. Never discard the last legal
+          // candidate: a forced line must still take the collision path.
+          if (nstarted > 0 && cur_iters[idx].GetN() == 0) {
+            if (busy_fallback < 0 ||
+                current_score[idx] > current_score[busy_fallback]) {
+              busy_fallback = idx;
+            }
+            continue;
+          }
           float score = current_score[idx];
           if (score > best) {
             second_best = best;
@@ -1787,6 +1797,10 @@ void SearchWorker::PickNodesToExtendTask(
             can_exit = true;
           }
         }
+        if (best_idx < 0 && busy_fallback >= 0) {
+          best_idx = busy_fallback;
+          best_edge = cur_iters[best_idx];
+        }
         int new_visits = 0;
         if (second_best_edge) {
           int estimated_visits_to_change_best = std::numeric_limits<int>::max();
@@ -1805,6 +1819,8 @@ void SearchWorker::PickNodesToExtendTask(
           // No second best - only one edge, so everything goes in here.
           new_visits = cur_limit;
         }
+        // A fresh edge can absorb one expansion in this wave.
+        if (current_nstarted[best_idx] == 0) new_visits = 1;
         if (best_idx >= vtp_last_filled.back()) {
           auto* vtp_array = visits_to_perform.back().get()->data();
           std::fill(vtp_array + (vtp_last_filled.back() + 1),
