@@ -1563,6 +1563,30 @@ void SearchWorker::EnsureNodeTwoFoldCorrectForDepth(Node* child_node,
   }
 }
 
+namespace {
+// Estimate the reachable policy mass in an in-flight subtree. Read only
+// expanded nodes: an unvisited node may be getting its edges installed
+// concurrently. Unexamined probability mass is optimistically available.
+float AvailablePolicyMass(Node* node, int depth, int* remaining) {
+  if (!node || !node->GetNInFlight()) return 1.0f;
+  if (!node->GetN()) return 0.0f;
+  if (node->IsTerminal()) return 1.0f;
+  if (depth == 0 || *remaining <= 0) {
+    return (1.0f + node->GetN()) / (1.0f + node->GetNStarted());
+  }
+  float blocked = 0.0f;
+  for (auto& edge : node->Edges()) {
+    if (*remaining <= 0) break;
+    --*remaining;
+    if (edge.GetNInFlight()) {
+      blocked += edge.GetP() *
+                 (1.0f - AvailablePolicyMass(edge.node(), depth - 1, remaining));
+    }
+  }
+  return std::clamp(1.0f - blocked, 0.0f, 1.0f);
+}
+}  // namespace
+
 void SearchWorker::PickNodesToExtendTask(
     Node* node, int base_depth, int collision_limit,
     const std::vector<Move>& moves_to_base,
@@ -1740,6 +1764,13 @@ void SearchWorker::PickNodesToExtendTask(
               ++cur_iters[idx];
             }
             current_nstarted[idx] = cur_iters[idx].GetNStarted();
+            // On-demand propagation, independent of the other workers'
+            // lifetimes. Never rewrite the stored neural network prior.
+            if (cur_iters[idx].GetNInFlight()) {
+              int remaining = 32;
+              current_pol[idx] *=
+                  AvailablePolicyMass(cur_iters[idx].node(), 3, &remaining);
+            }
           }
           int nstarted = current_nstarted[idx];
           const float util = current_util[idx];
