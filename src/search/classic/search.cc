@@ -1831,6 +1831,15 @@ void SearchWorker::PickNodesToExtendTask(
           current_score[best_idx] = current_pol[best_idx] * puct_mult /
                                         (1 + current_nstarted[best_idx]) +
                                     current_util[best_idx];
+        } else {
+          // A failed start has no completed visits. Use its local FPU as
+          // one pseudo-observation and weight virtual losses by pressure.
+          const float pressure = static_cast<float>(new_visits);
+          const float weight = pressure / (pressure + 4.0f);
+          current_util[best_idx] += weight * (-1.0f - current_util[best_idx]);
+          current_score[best_idx] = current_pol[best_idx] * puct_mult /
+                                        (1 + current_nstarted[best_idx]) +
+                                    current_util[best_idx];
         }
         if ((decremented &&
              (child_node->GetN() == 0 || child_node->IsTerminal()))) {
